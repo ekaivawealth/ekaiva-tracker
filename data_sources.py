@@ -186,7 +186,7 @@ class NiftyIndicesSource:
                 continue
             hit = self._match(snap, nse_label or name)
             if hit:
-                return hit
+                return ((dt.date.today() - dt.timedelta(days=back)).isoformat(), hit[1])
         return None
 
     def _weekly_from_snapshots(self, label, years) -> pd.Series:
@@ -209,7 +209,7 @@ class NiftyIndicesSource:
                     continue
                 hit = self._match(snap, label)
                 if hit:
-                    val = (pd.Timestamp(fri.date()), float(hit[1]))
+                    val = (pd.Timestamp(day), float(hit[1]))
                     break
             if val:
                 rows.append(val)
@@ -285,14 +285,18 @@ class NiftyIndicesSource:
             except Exception:
                 pass
             return self._daily_from_snapshots(label, min(years, 1.5))
-        # weekly basis: Friday snapshots are enough
-        s = self._weekly_from_snapshots(label, years)
-        if len(s) >= 5:
-            return s
+        # Try the historical endpoint first; weekly snapshots are a slower fallback.
         try:
-            return self._backpage_history(label, years)
-        except Exception:
-            return s
+            historical = self._backpage_history(label, years)
+        except Exception as exc:
+            print(f"[NSE] {label}: historical endpoint failed: {exc}", flush=True)
+            historical = pd.Series(dtype="float64")
+        if len(historical) and len(historical.resample("W-FRI").last().dropna()) >= max(config.SMA_PERIODS):
+            return historical
+        snapshots = self._weekly_from_snapshots(label, years)
+        combined = pd.concat([snapshots, historical])
+        return combined[~combined.index.duplicated(keep="last")].sort_index()
+
 
 
 # ===========================================================================
@@ -364,7 +368,7 @@ def _load_seed(name: str) -> pd.Series:
         s = df.iloc[:, 0].dropna()
         idx = pd.to_datetime(s.index)
         if hasattr(idx, "tz") and idx.tz is not None:
-            idx = idx.tz_convert(None)
+            idx = idx.tz_localize(None)
         idx = idx.normalize()
         s = pd.Series(s.values, index=idx, name=name)
         return s[~s.index.duplicated(keep="last")].sort_index()
@@ -437,7 +441,7 @@ class YFinanceSource:
                 return pd.Series(dtype="float64")
             idx = pd.to_datetime(s.index)
             if hasattr(idx, "tz") and idx.tz is not None:
-                idx = idx.tz_convert(None)
+                idx = idx.tz_localize(None)
             idx = idx.normalize()
             s = pd.Series(s.values, index=idx, name=name)
             return s[~s.index.duplicated(keep="last")].sort_index()
@@ -501,8 +505,8 @@ class YFinanceSource:
             combined = pd.concat([seed, live])
             combined = combined[~combined.index.duplicated(keep="last")].sort_index()
             return combined
-        if len(seed) >= 200:
-            return seed          # no live data — seed alone is sufficient for SMA
+        if len(seed) > 0:
+            return seed          # preserve even partial verified seed history
         if len(live) > 0:
             return live          # no seed yet — use live directly
         return pd.Series(dtype="float64")
