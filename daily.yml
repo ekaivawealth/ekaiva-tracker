@@ -40,8 +40,8 @@ jobs:
           path: |
             data/tracker_sma.db
             data/tracker_ema.db
-          key: tracker-history-v2-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: tracker-history-v2-
+          key: tracker-history-v3-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: tracker-history-v3-
       - name: Build SMA + EMA dashboards
         env:
           SMARTAPI_KEY: ${{ secrets.SMARTAPI_KEY }}

@@ -55,39 +55,50 @@ def fetch_for_index(name, meta, equity, fallback, vix, backfill_years):
     nse_label, token = meta["nse_label"], meta["smartapi_token"]
     src = vix if config.is_volatility(name) else equity
 
-    log = logging.getLogger("run_daily")
-    # Keep previously verified prices and merge fresh history, including missed days.
-    def merge_history(source):
-        try:
-            series = source.daily_history(name, nse_label, token, backfill_years)
-            store.upsert_daily(name, series)
-            log.info("%s %s history rows=%d", name, source.name, len(series))
-        except Exception:
-            log.exception("%s %s history failed", name, source.name)
+    if store.latest_daily_date(name) is None:
+        # no history yet -> deep backfill
+        s = src.daily_history(name, nse_label, token, backfill_years)
+        if len(s) == 0 and not config.is_volatility(name):
+            s = fallback.daily_history(name, nse_label, token, backfill_years)
+        store.upsert_daily(name, s)
 
-    merge_history(src)
+    # ALWAYS refresh the most recent close so the current (forming) week is live,
+    # even on the very first run.
+    latest = src.latest_close(name, nse_label, token)
+    if latest is None and not config.is_volatility(name):
+        latest = fallback.latest_close(name, nse_label, token)
+    if latest:
+        d, c = latest
+        store.upsert_daily(name, pd.Series([c], index=[pd.Timestamp(d)]))
+
     daily = store.load_daily(name)
-    weeks = len(compute.to_weekly(daily, include_forming=True))
-    stale = daily.empty or (pd.Timestamp(dt.date.today()) - daily.index.max()).days > 7
-    if (weeks < max(config.SMA_PERIODS) or stale) and not config.is_volatility(name):
-        merge_history(fallback)
-    # Choose newest dated quote, rather than accepting a stale primary quote.
-    quotes = []
-    for source in ([src] if config.is_volatility(name) else [src, fallback]):
-        try:
-            quote = source.latest_close(name, nse_label, token)
-            if quote:
-                d, c = quote
-                quotes.append((pd.Timestamp(d), float(c)))
-        except Exception:
-            log.exception("%s %s latest close failed", name, source.name)
-    if quotes:
-        d, c = max(quotes, key=lambda q: q[0])
-        store.upsert_daily(name, pd.Series([c], index=[d]))
-    daily = store.load_daily(name)
-    log.info("%s merged rows=%d weeks=%d latest=%s", name, len(daily),
-             len(compute.to_weekly(daily, include_forming=True)),
-             daily.index.max() if len(daily) else "none")
+
+    # Seed files in this repository currently end around June 2026. Some Yahoo
+    # index tickers return the latest close but omit the intervening daily bars.
+    # Detect a material recent hole and backfill it from the NSE historical API.
+    # This is deliberately gap-triggered so healthy Yahoo histories do not cause
+    # unnecessary NSE requests for every index on every run.
+    if len(daily) >= 2 and not config.is_volatility(name):
+        gaps = daily.index.to_series().diff().dt.days
+        recent_cutoff = pd.Timestamp.today().normalize() - pd.Timedelta(days=220)
+        has_recent_gap = bool(((gaps > 10) & (daily.index.to_series() >= recent_cutoff)).any())
+        if has_recent_gap:
+            log = logging.getLogger("run_daily")
+            log.warning("%s: recent historical gap detected; requesting NSE backfill.", name)
+            try:
+                supplemental = fallback.daily_history(
+                    name, nse_label, token, backfill_years
+                )
+                if supplemental is not None and len(supplemental):
+                    store.upsert_daily(name, supplemental)
+                    daily = store.load_daily(name)
+                    log.info("%s: NSE backfill merged (%d rows; latest %s).",
+                             name, len(supplemental), daily.index.max().date())
+                else:
+                    log.warning("%s: NSE backfill returned no rows; keeping existing history.", name)
+            except Exception as exc:
+                log.exception("%s: NSE gap backfill failed: %s", name, exc)
+
     return daily
 
 
