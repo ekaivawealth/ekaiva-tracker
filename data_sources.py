@@ -223,25 +223,59 @@ class NiftyIndicesSource:
         return s
 
     def _backpage_history(self, label, years) -> pd.Series:
+        """Fetch daily history in <=365-day chunks.
+
+        The Nifty Indices historical endpoint may reject multi-year requests.
+        Chunking avoids an empty response that otherwise leaves the dashboard
+        with only the old seed CSV plus the latest live close.
+        """
         end = dt.date.today()
         start = end - dt.timedelta(days=int(years * 365.25))
-        cinfo = json.dumps({"name": label, "startDate": start.strftime("%d-%b-%Y"),
-                            "endDate": end.strftime("%d-%b-%Y"), "indexName": label})
-        r = self._sess().post(
-            "https://www.niftyindices.com/Backpage.aspx/getHistoricaldatatabletoString",
-            data=json.dumps({"cinfo": cinfo}),
-            headers={"Content-Type": "application/json; charset=UTF-8"}, timeout=25)
-        recs = json.loads(r.json()["d"])
         rows = []
-        for rec in recs:
-            d = rec.get("HistoricalDate") or rec.get("Date")
-            c = rec.get("CLOSE") or rec.get("Close") or rec.get("close")
-            if d and c not in (None, ""):
-                rows.append((pd.to_datetime(d), float(c)))
+        cursor = start
+        headers = {
+            "Content-Type": "application/json; charset=UTF-8",
+            "X-Requested-With": "XMLHttpRequest",
+            "Referer": "https://www.niftyindices.com/reports/historical-data",
+        }
+        while cursor <= end:
+            chunk_end = min(cursor + dt.timedelta(days=364), end)
+            cinfo = json.dumps({
+                "name": label,
+                "startDate": cursor.strftime("%d-%b-%Y"),
+                "endDate": chunk_end.strftime("%d-%b-%Y"),
+                "indexName": label,
+            })
+            try:
+                response = self._sess().post(
+                    "https://www.niftyindices.com/Backpage.aspx/getHistoricaldatatabletoString",
+                    data=json.dumps({"cinfo": cinfo}),
+                    headers=headers,
+                    timeout=35,
+                )
+                response.raise_for_status()
+                body = response.json()
+                raw = body.get("d", "[]")
+                recs = json.loads(raw) if isinstance(raw, str) else raw
+                if isinstance(recs, list):
+                    for rec in recs:
+                        d = rec.get("HistoricalDate") or rec.get("Date")
+                        c = rec.get("CLOSE") or rec.get("Close") or rec.get("close")
+                        if d and c not in (None, "", "-"):
+                            try:
+                                rows.append((pd.to_datetime(d), float(str(c).replace(",", ""))))
+                            except (TypeError, ValueError):
+                                continue
+            except Exception as exc:
+                print(f"[NSE] {label}: history chunk {cursor} to {chunk_end} failed: {exc}", flush=True)
+            cursor = chunk_end + dt.timedelta(days=1)
+            time.sleep(0.25)
+
         if not rows:
             return pd.Series(dtype="float64")
-        rows.sort()
+        rows.sort(key=lambda x: x[0])
         s = pd.Series([c for _, c in rows], index=[d for d, _ in rows])
+        s = s[~s.index.duplicated(keep="last")].sort_index()
         s.name = label
         return s
 
