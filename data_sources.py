@@ -319,17 +319,30 @@ class NiftyIndicesSource:
             except Exception:
                 pass
             return self._daily_from_snapshots(label, min(years, 1.5))
-        # Try the historical endpoint first; weekly snapshots are a slower fallback.
+        # Try the per-index historical endpoint first.
         try:
             historical = self._backpage_history(label, years)
         except Exception as exc:
             print(f"[NSE] {label}: historical endpoint failed: {exc}", flush=True)
             historical = pd.Series(dtype="float64")
-        if len(historical) and len(historical.resample("W-FRI").last().dropna()) >= max(config.SMA_PERIODS):
-            return historical
-        snapshots = self._weekly_from_snapshots(label, years)
-        combined = pd.concat([snapshots, historical])
-        return combined[~combined.index.duplicated(keep="last")].sort_index()
+
+        # Do not judge completeness only by total row count: an old series can have
+        # 200+ weekly observations and still be missing the entire recent period.
+        # If the endpoint is stale, backfill the latest 52 weekly closes from NSE's
+        # dated all-index snapshots and merge them into the daily series.
+        today = pd.Timestamp(dt.date.today())
+        is_stale = (len(historical) == 0 or
+                    (today - pd.Timestamp(historical.index.max()).normalize()).days > 10)
+        if is_stale:
+            print(f"[NSE] {label}: history ends "
+                  f"{historical.index.max().date() if len(historical) else 'nowhere'}; "
+                  "trying recent weekly snapshots.", flush=True)
+            snapshots = self._weekly_from_snapshots(label, years=min(float(years), 1.0))
+            if len(snapshots):
+                historical = pd.concat([historical, snapshots])
+                historical = historical[~historical.index.duplicated(keep="last")].sort_index()
+
+        return historical
 
 
 
